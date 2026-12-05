@@ -26,8 +26,11 @@ on:
     tags:
       - 'build-*'
   schedule:
-    # Mondays 06:00 UTC: pick up new upstream releases without any manual step.
-    - cron: '0 6 * * 1'
+    # Daily 06:00 UTC. The check job exits after a few seconds when the upstream
+    # version is already published, so polling daily costs nothing and keeps the
+    # lag between an upstream release and the RPM under a day (it was up to a
+    # week with a weekly cron).
+    - cron: '0 6 * * *'
 
 permissions:
   contents: write
