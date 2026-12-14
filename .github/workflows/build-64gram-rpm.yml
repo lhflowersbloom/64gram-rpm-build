@@ -58,34 +58,49 @@ jobs:
           INPUT_VERSION: ${{ github.event_name == 'workflow_dispatch' && inputs.version || '' }}
         run: |
           set -euo pipefail
+
+          # Every API call is authenticated and retried. Anonymous requests come
+          # from shared runner IPs and hit the 60/hour limit, which surfaces as
+          # "curl exit code 22" and killed the scheduled runs on Dec 10 and
+          # Dec 13; a plain 5xx would have done the same, hence --retry-all-errors.
+          api() {
+            curl -fsSL --retry 5 --retry-delay 3 --retry-all-errors \
+              -H "Authorization: Bearer ${GH_TOKEN}" \
+              -H "Accept: application/vnd.github+json" "$@"
+          }
+
           V="$INPUT_VERSION"
           if [ -z "$V" ] || [ "$V" = "latest" ]; then
-            V=$(curl -fsSL "https://api.github.com/repos/${UPSTREAM}/releases/latest" | jq -r .tag_name)
+            V=$(api "https://api.github.com/repos/${UPSTREAM}/releases/latest" | jq -r '.tag_name // empty') \
+              || { echo "::error::GitHub API did not answer for the upstream release feed"; exit 1; }
             V="${V#v}"
           fi
+          [ -n "$V" ] || { echo "::error::upstream version resolved to an empty string"; exit 1; }
 
-          # 64Gram versions are its own (1.2.13); the Telegram Desktop version it
-          # is based on (7.4.4) is what "Provides: telegram-desktop" must
+          # 64Gram versions are its own (1.2.16); the Telegram Desktop version it
+          # is based on (7.5.3) is what "Provides: telegram-desktop" must
           # advertise. Upstream states it in the release notes as
-          # "v1.2.13 (TDesktop v7.4.4)"; older releases only had it in the
+          # "v1.2.16 (TDesktop v7.5.3)"; older releases only had it in the
           # "Bump to X / Upstream version: Y" commit message.
-          BODY=$(curl -fsSL "https://api.github.com/repos/${UPSTREAM}/releases/tags/v${V}" \
-            | jq -r '.body // ""')
+          # sed | head trips pipefail with SIGPIPE when there are several hits,
+          # hence the trailing "|| true" on both pipelines.
+          BODY=$(api "https://api.github.com/repos/${UPSTREAM}/releases/tags/v${V}" \
+            | jq -r '.body // empty') || BODY=""
           UVER=$(printf '%s' "$BODY" \
-            | sed -n 's/.*(TDesktop v\([0-9][0-9.]*\)).*/\1/p' | head -1)
+            | sed -n 's/.*(TDesktop v\([0-9][0-9.]*\)).*/\1/p' | head -1) || true
           if [ -z "$UVER" ]; then
-            UVER=$(curl -fsSL "https://api.github.com/repos/${UPSTREAM}/commits/v${V}" \
+            UVER=$(api "https://api.github.com/repos/${UPSTREAM}/commits/v${V}" \
               | jq -r '.commit.message' \
-              | sed -n 's/.*Upstream version:[[:space:]]*\([0-9][0-9.]*\).*/\1/p' | head -1)
+              | sed -n 's/.*Upstream version:[[:space:]]*\([0-9][0-9.]*\).*/\1/p' | head -1) || true
           fi
 
           # A scheduled run that finds an existing release for this version has
           # nothing to do; manual and tag runs always rebuild.
-          ALREADY=$(curl -fsSL -H "Authorization: Bearer ${GH_TOKEN}" \
-            "https://api.github.com/repos/${GITHUB_REPOSITORY}/releases?per_page=100" \
+          ALREADY=$(api "https://api.github.com/repos/${GITHUB_REPOSITORY}/releases?per_page=100" \
             | jq -r '.[].tag_name' | grep -c "^build-${V}-" || true)
+          ALREADY="${ALREADY:-0}"
           BUILD=true
-          if [ "${GITHUB_EVENT_NAME}" = "schedule" ] && [ "${ALREADY}" -gt 0 ]; then
+          if [ "${GITHUB_EVENT_NAME}" = "schedule" ] && [ "${ALREADY}" -gt 0 ] 2>/dev/null; then
             BUILD=false
           fi
 
